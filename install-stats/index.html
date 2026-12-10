@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<!--
+  Renders the daily install series collected by scripts/collect-install-stats.sh.
+
+  Deltas are computed here, at render time, rather than stored in data.json.
+  GitHub reports download_count as a lifetime total, so "installs today" is a
+  difference between consecutive snapshots; deriving it on read means a
+  corrected or backfilled snapshot cannot leave a stale delta behind it.
+
+  Plain HTML with no build step and no dependencies: it is served from the same
+  gh-pages branch the collector commits to, and a chart library would add a
+  supply-chain surface to a page that shows two columns of numbers.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cortex install stats</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1a1a1a;
+    --bg: #fff;
+    --muted: #666;
+    --rule: #e3e3e3;
+    --mac: #3730a3;
+    --ci: #9a3412;
+    --flat: #f7f7f8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e8e8e8; --bg: #141416; --muted: #9b9ba3;
+      --rule: #2e2e33; --mac: #a5b4fc; --ci: #fdba74; --flat: #1d1d21;
+    }
+  }
+  body {
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, sans-serif;
+    color: var(--fg); background: var(--bg);
+    margin: 0 auto; padding: 2.5rem 1.25rem 4rem; max-width: 54rem;
+  }
+  h1 { font-size: 1.4rem; margin: 0 0 .2rem; }
+  h2 { font-size: 1.05rem; margin: 2.5rem 0 .6rem; }
+  .sub { color: var(--muted); margin: 0 0 1.75rem; font-size: .9rem; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: .4rem .55rem; border-bottom: 1px solid var(--rule); }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { font-weight: 600; font-size: .78rem; color: var(--muted);
+             text-transform: uppercase; letter-spacing: .04em; }
+  tbody tr:hover { background: var(--flat); }
+  .mac { color: var(--mac); font-weight: 600; }
+  .ci  { color: var(--ci); }
+  .delta { font-size: .85rem; color: var(--muted); }
+  .delta.up { color: var(--mac); }
+  .bar { display: inline-block; height: .62rem; border-radius: 2px;
+         background: var(--mac); vertical-align: middle; min-width: 1px; }
+  .caveat {
+    border-left: 3px solid var(--rule); padding: .1rem 0 .1rem 1rem;
+    margin: 2rem 0; color: var(--muted); font-size: .88rem;
+  }
+  .caveat strong { color: var(--fg); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }
+  .empty { color: var(--muted); font-style: italic; padding: 1.5rem 0; }
+  .pre  { color: var(--muted); font-size: .8rem; }
+</style>
+</head>
+<body>
+
+<h1>Cortex install stats</h1>
+<p class="sub">
+  Estimated installs per day, with CI subtracted out.
+  Updated daily by <code>.github/workflows/install-stats.yaml</code>.
+</p>
+
+<div class="caveat">
+  <strong>How the estimate works.</strong>
+  Every install fetches <code>checksums.txt</code> exactly once, so counting those
+  fetches counts installs — on every platform, without double-counting the two
+  binaries each install downloads.
+  The release smoke test installs <em>exactly as a real user would</em>
+  (<code>curl | sh</code> from GitHub Releases), so it lands in that number too and
+  cannot be filtered out by behaviour. It can be subtracted by <em>count</em>: one
+  install per job that ran the test lands in these figures, passed or failed —
+  each job installs three times, but on a push to main the other two land on
+  <code>main-latest</code>, whose counts reset on every push and are excluded
+  here. The test runs an architecture matrix, so a run is worth as many installs
+  as it had legs that ran;
+  the collector records that per run rather than this page assuming a number, which
+  is what keeps runs from before the matrix counted correctly too.
+  <br><br>
+  <strong>What it still cannot tell you.</strong> <em>Cortex Installs</em> means
+  "not CI" — it <strong>still includes maintainers and contributors</strong>, and at
+  this scale a few of us on a few machines could account for most of it. Nothing
+  here separates us from new users. And installs cannot show whether anyone kept
+  using Cortex afterwards: it collects nothing from the workstation by design, so
+  retention is deliberately unmeasurable from here.
+</div>
+
+<h2>Daily totals</h2>
+<div id="daily"></div>
+
+<h2>By release</h2>
+<p class="sub" id="by-release-sub"></p>
+<div id="releases"></div>
+
+<p class="pre">
+  Cortex is an open-source proxy that gives agentic workloads an identity, the right
+  credentials for each call, and a record of what they did.
+  <a href="https://github.com/rossoctl/cortex">Source and install instructions</a>
+  &middot; <a href="https://github.com/rossoctl/cortex/blob/main/CONTRIBUTING.md#install-stats">How
+  these figures are collected</a>
+</p>
+
+<script>
+// ---------------------------------------------------------------------------
+// Rendering helpers
+// ---------------------------------------------------------------------------
+
+// Every per-platform key, for the tarballs-per-install ratio check. Excludes
+// "checksums" and "other" -- those are not tarballs.
+//
+// Platform is never used to CLASSIFY an install as CI or not: the release smoke
+// test installs the same way a user does, so a per-platform split cannot separate
+// the two, and reading linux_amd64 as "CI" would erase real Linux users. The
+// by-release table does subtract a counted CI figure from its Linux column, which
+// is a different operation -- the count comes from the workflow run list, not from
+// the platform. Subtracting by
+// count does not have that failure mode.
+const PLATFORMS = ["darwin_arm64", "darwin_amd64", "linux_amd64", "linux_arm64"];
+
+// Installs one smoke run adds to the figures THIS PAGE reads.
+//
+// Recorded per run by the collector, as how many of its jobs ran the smoke-test
+// step, and read here rather than assumed. The workflow runs an architecture matrix
+// and every leg fresh-installs the current stable release first thing, so a run is
+// worth as many installs as it had legs that ran, passing or not -- and the number
+// changes whenever a leg is added or removed.
+// A constant cannot track that: 1 undercounts every run since the matrix landed,
+// and 2 would overcount every run before it, retroactively, because the figures
+// those runs produced are already in the series.
+//
+// DEFAULT 1 for a run with no `installs` field. That is not a fallback guess: the
+// field postdates the matrix, and a snapshot taken before it was recorded is a
+// snapshot of a workflow that had exactly one job. So 1 is the measured answer for
+// those runs and this page needs no cutoff date to know it.
+//
+// Each job installs three times -- a fresh install of the newest stable tag, an
+// upgrade to the tag under test, and a no-op re-run of it -- so it fetches more
+// than one checksums.txt. But on a main push the tag under test is main-latest,
+// which the collector excludes from .totals because --clobber resets its counts.
+// So exactly one fetch per job lands where this page counts.
+//
+// The live figures settled the per-job number, back when a run was one job: v0.8.1
+// had 71 checksums fetches against 51 successful runs since it published. At 2 per
+// run CI alone would have been 102, more than the release had ever been fetched. At
+// 1, 51 CI + 20 people = 71, and the Linux tarballs agreed independently
+// (112 / 2 = 56 = 51 + 5).
+//
+// A TAG-push run adds more, on the tag under test: every leg after the fresh install
+// lands on that tag, and none of them is subtracted. That is 2 installs per job (the
+// upgrade and the re-install), so the people figure runs high by up to 2 per job on a
+// day that cut a tag. That is stated in the footnote rather than modelled.
+const installsOf = (run) =>
+  typeof run.installs === "number" ? run.installs : 1;
+
+const esc = (s) =>
+  String(s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const at = (obj, key) => (obj && obj[key]) || 0;
+
+// A delta needs a previous snapshot to subtract. The first row has none, and a
+// gap in the series (a failed cron run) means the next delta spans more than
+// one day -- shown as-is rather than averaged, since inventing a daily rate
+// from a multi-day gap would misrepresent the data.
+function deltaCell(curr, prev) {
+  if (prev === null) return '<span class="delta">—</span>';
+  const d = curr - prev;
+  if (d === 0) return '<span class="delta">0</span>';
+  const cls = d > 0 ? "delta up" : "delta";
+  return `<span class="${cls}">${d > 0 ? "+" : ""}${d}</span>`;
+}
+
+// People = installs - CI. Clamped at zero for display, but whether it WANTED to
+// go negative is returned too: that means more CI runs were counted than installs
+// observed, which is a timing artefact when small (a run landing between two
+// snapshots) and a broken CI model when persistent. Showing "~0" with a marker
+// beats silently rendering a plausible-looking 0.
+function people(installs, ciTests) {
+  const raw = installs - ciTests;
+  return { value: Math.max(0, raw), underflow: raw < 0, raw };
+}
+
+// Every CI run the series has ever seen, merged across snapshots and deduped on
+// id, sorted ascending by start time, as {at, installs}. The API only returns the
+// last 100 runs (~10 days at the current rate), so reading just the newest snapshot
+// would report 0 for any older interval and subtract nothing from it — silently, as
+// though measured. Merging keeps a run for as long as the series is kept.
+//
+// The install count travels WITH the run rather than being applied to a total,
+// because it varies per run: the matrix means a run is worth one install per job
+// that ran, and the series spans runs from before the matrix existed. Summing
+// per-run is the only arithmetic that is right for both.
+//
+// LAST SNAPSHOT WINS on a repeated id, which is what lets a run first recorded
+// without an `installs` field be corrected by a later snapshot that has one —
+// snapshots are iterated in date order, so the newer value overwrites.
+//
+// A snapshot whose query failed carries null and contributes nothing, rather than
+// being read as "no runs that day".
+//
+// RUNS THAT INSTALLED NOTHING ARE DROPPED HERE, not by the collector. It records
+// every completed run, zeros included, so that it can recognise a skipped run as
+// one it has already looked at instead of re-querying it daily forever — about a
+// third of the window is skipped runs. They subtract nothing either way, so the
+// only thing this filter changes is the run COUNT the hover text quotes, which
+// should mean "runs that installed" to match the number beside it.
+//
+// Shared by both tables, so it is computed once here rather than per-render.
+function mergeRuns(snapshots) {
+  const byId = new Map();
+  for (const s of snapshots) {
+    if (!Array.isArray(s.smoke_runs)) continue;
+    for (const r of s.smoke_runs) {
+      if (r && r.id != null && r.created_at) {
+        // A run recorded before the collector named platforms was a Linux run: the
+        // macOS smoke test did not exist yet (#956).
+        byId.set(r.id, {
+          at: r.created_at,
+          installs: installsOf(r),
+          platform: r.platform === "darwin" ? "darwin" : "linux",
+        });
+      }
+    }
+  }
+  return [...byId.values()]
+    .filter((r) => r.installs > 0)
+    .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+}
+
+// Runs and the installs they account for, over a set of runs already filtered to
+// the span in question. Returned together because every caller needs both: the run
+// count is what the hover text explains, and the install count is what gets
+// subtracted.
+const tally = (rs) => ({
+  runs: rs.length,
+  installs: rs.reduce((n, r) => n + r.installs, 0),
+  // Per platform as well, for the releases table, which takes each off its own
+  // column: a macOS run fetches darwin tarballs, a Linux run linux ones. The daily
+  // table needs only the total, since checksums.txt counts installs on every platform.
+  linux: rs.reduce((n, r) => n + (r.platform === "darwin" ? 0 : r.installs), 0),
+  darwin: rs.reduce((n, r) => n + (r.platform === "darwin" ? r.installs : 0), 0),
+});
+
+let runs = [];
+
+function renderDaily(snapshots) {
+  const el = document.getElementById("daily");
+  if (snapshots.length < 2) {
+    el.innerHTML = '<p class="empty">Not enough history yet — a daily figure is '
+      + 'the difference between two snapshots, so the first one records only a '
+      + 'baseline and the first real row appears the day after.</p>';
+    return;
+  }
+
+  // Runs in (lo, hi], by timestamp. This is the fix for the window error: a row's
+  // downloads accrued between two snapshots, so its CI has to be counted over the
+  // same span. Bucketing by calendar date put ~88% of each row's runs in the wrong
+  // row, because the cron fires at 03:17 UTC and only 6 of 50 runs started before
+  // it — an error larger than the ~2.5 installs/day the row reports.
+  const runsBetween = (lo, hi) =>
+    tally(runs.filter((r) => r.at > lo && r.at <= hi));
+
+  const rows = [];
+  let maxPeople = 1;
+
+  for (let i = 1; i < snapshots.length; i++) {
+    const prevSnap = snapshots[i - 1];
+    const currSnap = snapshots[i];
+    const prev = prevSnap.totals;
+    const curr = currSnap.totals;
+
+    // checksums is the install count: the installer fetches two tarballs per
+    // install but verifies both against one checksums file, so the platform sum
+    // double-counts and this does not.
+    const installs = at(curr, "checksums") - at(prev, "checksums");
+
+    // An interval can only be adjusted if both ends are timestamped AND some
+    // snapshot at or after its end actually carries a run list.
+    //
+    // That second test is the one that matters: a snapshot whose query failed holds
+    // null, mergeRuns skips it, and no earlier snapshot's window reaches forward
+    // into this interval -- so runsBetween would return 0 and the row would read
+    // "no CI" on the strength of a failed request. Checking from i onward is enough
+    // because the next successful snapshot's last-100 list covers the gap, which is
+    // why this self-repairs the following day.
+    const measured = snapshots.slice(i).some((s) => Array.isArray(s.smoke_runs));
+    const haveBounds = prevSnap.taken_at && currSnap.taken_at && measured;
+    const span = haveBounds
+      ? runsBetween(prevSnap.taken_at, currSnap.taken_at) : null;
+    const ciRuns = span === null ? null : span.runs;
+
+    // One install per JOB that ran reaches these figures, summed per run rather
+    // than multiplied: an arch matrix makes a run worth more than one, and the
+    // series spans runs from before it. Each job installs three times, but on a
+    // push to main the two extra legs land on main-latest, which the collector
+    // excludes from .totals. See installsOf for the arithmetic that settles it.
+    const ciInstalls = span === null ? null : span.installs;
+    const est = ciInstalls === null
+      ? { value: null, underflow: false, raw: null }
+      : people(installs, ciInstalls);
+    if (est.value > maxPeople) maxPeople = est.value;
+
+    rows.push({ date: currSnap.date, installs, ciRuns, ciInstalls, est });
+  }
+  const hasCI = rows.some((r) => r.ciRuns !== null);
+
+  const html = rows.map((r) => {
+    const w = r.est.value > 0
+      ? Math.max(1, Math.round((r.est.value / maxPeople) * 90)) : 0;
+
+    // The measured total is not given a column -- it is the sum of the two that
+    // are -- but it stays on hover: when the subtraction underflows, the total is
+    // the number that explains why this cell reads ~0.
+    const peopleCell = r.est.value === null
+      ? '<span class="delta" title="no CI data for this interval — unknown, not zero">?</span>'
+      : r.est.underflow
+        ? `<span class="delta" title="${r.installs} installs recorded against ${r.ciRuns} CI runs (${r.ciInstalls} installs), so this would be ${r.est.raw}: more CI counted than installed, most likely a run straddling a snapshot">~0</span>`
+        : `<strong class="mac">${r.est.value}</strong>`;
+
+    return `<tr>
+      <td>${esc(r.date)}</td>
+      <td>${peopleCell}</td>
+      <td style="text-align:left">${w ? `<span class="bar" style="width:${w}px"></span>` : ""}</td>
+      <td class="ci"${r.ciRuns !== null
+        ? ` title="${r.ciRuns} runs, one install per job that ran"` : ""
+      }>${r.ciInstalls === null ? "?" : r.ciInstalls}</td>
+    </tr>`;
+  }).reverse().join("");
+
+  el.innerHTML = `<table>
+    <thead><tr>
+      <th>Date</th>
+      <th>Cortex Installs</th><th></th>
+      <th>Cortex CI Tests</th>
+    </tr></thead>
+    <tbody>${html}</tbody>
+  </table>
+  <p class="sub" style="margin-top:.7rem">
+    <strong>Cortex Installs</strong> is installs that were not CI. It is derived,
+    not measured: GitHub reports one combined figure — fetches of
+    <code>checksums.txt</code>, one per install on every platform — and this column
+    is that figure minus the CI installs beside it. Add the two columns back
+    together to recover it.
+    <strong>Cortex CI Tests</strong> is one install per job of the release smoke
+    test that ran, passed or failed, with one job per architecture. It installs exactly the
+    way a person does, which is why it has to be subtracted rather than filtered
+    out. On a day that cut a release tag the real figure is higher by up to 2 per job,
+    because a tag-push job's upgrade and re-install legs land on that tag instead of
+    on <code>main-latest</code>, and are not counted here.
+    Each row covers the span between two snapshots, and CI runs are counted over
+    that same span rather than by calendar date.
+    <code>~0</code> marks an interval where CI was counted higher than installs
+    (hover for the figures), and <code>?</code> means no CI data for that interval —
+    unknown, not zero.
+  </p>`;
+}
+
+// Release tags compare by version, not as strings: v0.10.0 must sort above
+// v0.9.0 and alpha.10 above alpha.9, neither of which a lexical compare gives.
+// (The current-release selection below has the same complaint about tag and
+// date sorts -- which release is "latest" is GitHub's answer, not ours -- but
+// ORDERING rows only needs precedence, which is local and exact.)
+//
+// Semver precedence: strip a leading "v", compare the dotted core numerically,
+// then a pre-release suffix (-alpha.3, -rc.2) BELOW the plain version, its
+// identifiers numeric where numeric and lexical otherwise -- so alpha < rc and
+// rc.10 > rc.9. A tag that does not parse sorts below every versioned one --
+// among themselves unparsed tags compare as strings -- so an unexpected
+// name still orders deterministically instead of failing to.
+function compareRelease(a, b) {
+  const parse = (tag) => {
+    // The dash is required to introduce a pre-release, so a malformed tag
+    // (anything the pattern does not match) falls below every versioned tag
+    // rather than being half-parsed into an ordering it does not mean.
+    const m = /^v?(\d+(?:\.\d+)*)(?:-(.+))?$/.exec(tag);
+    return m ? { core: m[1].split(".").map(Number), pre: m[2] && m[2].split(".") } : null;
+  };
+  const pa = parse(a), pb = parse(b);
+  if (!pa || !pb) return pa ? 1 : pb ? -1 : a < b ? -1 : a > b ? 1 : 0;
+  for (let i = 0; i < Math.max(pa.core.length, pb.core.length); i++) {
+    const d = (pa.core[i] || 0) - (pb.core[i] || 0);
+    if (d) return d;
+  }
+  // A pre-release sorts below the plain version: v0.7.0 above v0.7.0-rc.3.
+  if (pa.pre && !pb.pre) return -1;
+  if (!pa.pre && pb.pre) return 1;
+  if (!pa.pre) return 0;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+    const x = pa.pre[i], y = pb.pre[i];
+    if (x === y) continue;
+    if (x === undefined) return -1; // shorter pre-release = lower precedence
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1; // numeric identifiers sort below words
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// Per-release view: which versions are actually being fetched. Sorted by
+// version, highest first, so a release can be found without scanning the whole
+// table.
+//
+// It was sorted by install count before, and that read as scrambled: the sort
+// key was the checksums figure, which this table does not display, so rows
+// ordered by one number appeared shuffled against the two that are shown
+// (alpha.3 above alpha.7 on the strength of a figure the page never prints).
+// Version order costs nothing -- the tags are unique, so there are no ties to
+// break -- and answers "where is v0.7.0" directly.
+//
+// CI is filled for EVERY release the run history covers, not just the current one.
+// A run carries head_branch=main and no tag, so what is known is when it started,
+// and the smoke script's own rule for what its fresh install takes then: the
+// highest-versioned STABLE release (`gh release list --exclude-pre-releases`, then
+// `sort -V | tail -1`). So each stable release owns the runs from its publication
+// until a higher version is published, and both ends are in data.json already, so
+// the attribution is a bucketing of the merged run list rather than a new
+// measurement. The highest version's span is the open-ended one.
+//
+// This replaced a scope that filled the current row alone and left every other row
+// "—". The gap that exposed: the three releases that absorbed essentially all the CI
+// traffic are v0.8.1, v0.9.0 and v0.9.1, and two of them had already stopped being
+// current -- so their Linux columns carried CI with nothing subtracted and no figure
+// beside them saying how much. Lifetime, Mac leads Linux 646 tarballs to 548; those
+// three rows were the whole of the apparent Linux lead, which read as a platform
+// result rather than as the smoke test it is.
+//
+// What is NOT derived here is which release is CURRENT: GitHub's /releases/latest
+// still answers that, as it always did. The smoke test does not consult it -- it
+// passes --ref explicitly, picked by the rule above -- so the two can name
+// different releases, and each is used only for what it decides.
+
+function renderReleases(snapshots) {
+  const el = document.getElementById("releases");
+  const sub = document.getElementById("by-release-sub");
+  if (!snapshots.length) {
+    el.innerHTML = '<p class="empty">No data yet.</p>';
+    return;
+  }
+
+  const latest = snapshots[snapshots.length - 1];
+  sub.textContent = `Lifetime installs per release, as of ${latest.date}. `
+    + "Sorted by version, highest first. "
+    + "CI is subtracted from Linux on every release the run history reaches; "
+    + "a row the history cannot cover is marked unadjusted.";
+
+  // Releases with no downloads at all are dropped: the asset matrix publishes
+  // builds that have never been fetched, and listing dozens of zero rows would
+  // bury the handful that matter.
+  // Platform figures are halved to put them on the same scale as the install
+  // count. Each install pulls TWO tarballs of one platform (cortex + agentop)
+  // against one checksums file, so a raw tarball count double-counts. Halving is
+  // exact for anything installed normally; a hand-downloaded single binary makes
+  // a platform column land on .5, which is rounded and so may not sum to the
+  // checksums count. checksums is the figure to trust if they disagree.
+  //
+  // They disagree on more rows than rounding explains -- 26 of 42 today. Two
+  // different causes, and neither is "somebody skipped the installer": the v0.1 to
+  // v0.4 releases named the file kagenti-extensions_<ver>_checksums.txt, which
+  // platform_of's test("^checksums") files under "other", so they read 0 through no
+  // fault of their own. That is a collector bug, out of scope here, and it also
+  // understates the checksums total behind the daily table.
+  const perInstall = 2;
+  const half = (n) => Math.round(n / perInstall);
+
+  const rels = (latest.releases || [])
+    .map((r) => ({
+      tag: r.tag,
+      prerelease: r.prerelease,
+      installs: at(r.platforms, "checksums"),
+      linux: half(at(r.platforms, "linux_amd64") + at(r.platforms, "linux_arm64")),
+      mac: half(at(r.platforms, "darwin_arm64") + at(r.platforms, "darwin_amd64")),
+      tarballs: PLATFORMS.reduce((n, p) => n + at(r.platforms, p), 0),
+      // Starts a stable release's span as the smoke test's install target, and
+      // ends the span of every lower version. Not used to order rows.
+      published_at: r.published_at,
+    }))
+    .filter((r) => r.installs || r.tarballs)
+    .sort((a, b) => compareRelease(b.tag, a.tag));
+
+  if (!rels.length) {
+    el.innerHTML = '<p class="empty">No releases with downloads yet.</p>';
+    return;
+  }
+
+  // The release CI installs: whatever GitHub serves as /releases/latest, recorded
+  // by the collector. Not derived here, because every local rule gets it wrong --
+  // a lexical tag sort puts v0.9.0 above v0.10.0, and a published_at sort marks a
+  // v0.7.x backport published after v0.8.1 as current, which is a live case in this
+  // repo (release-0.6 and release-0.7 are both maintained). GitHub's answer is the
+  // one the installer follows, so it is the only one that matches reality.
+  const current = latest.latest_release || null;
+
+  // CI per release, counted over each release's OWN lifetime rather than over
+  // whatever window the API happened to return. A release download count is
+  // lifetime, so the CI figure has to be too, or the two cannot be differenced.
+  //
+  // A run's fresh install takes the highest-versioned STABLE release published by
+  // the time the run starts -- the smoke script's `sort -V | tail -1` over
+  // `gh release list --exclude-pre-releases`. So a stable release's span as the
+  // target is [its publication, the first publication of any higher version), and
+  // the spans come from the full release list rather than from `rels`: the script
+  // picks among every release, not only those with downloads.
+  //
+  // Ordering by PUBLICATION TIME instead, as this table once did, credited runs to
+  // whatever published last. Four pre-releases published in a row (v0.9.0-rc.1 to
+  // rc.4) were each charged with runs that all installed v0.8.1 -- 72 of them, so
+  // v0.8.1 read 85 people against a true 13, and the rc rows read ~0 (#1622). A
+  // backport published after a newer minor would be charged the same way.
+  //
+  // Two kinds of release are therefore never a target and get no span at all: a
+  // pre-release, and a stable release published after a higher version already was
+  // (a backport). CI does still land on them, through the upgrade and re-run legs of
+  // their own tag push, but a run carries no tag, so the run history cannot say
+  // which runs those were. That is unknown rather than zero, and renders "—".
+  //
+  // A RUN OLDER THAN EVERY STABLE RELEASE FALLS INTO NO SPAN, and is dropped from
+  // every tally: it installed something this data does not list. So the CI column
+  // sums to the runs the table can place, which is the most it can claim.
+  const stableByVersion = (latest.releases || [])
+    .filter((r) => !r.prerelease && r.published_at)
+    .sort((a, b) => compareRelease(b.tag, a.tag));
+
+  // tag -> {runs, installs}, one entry per release that has a span.
+  //
+  // A span's end is the first publication of any HIGHER version, which the walk
+  // finds by carrying the earliest publication seen so far: stableByVersion runs
+  // highest first, so when a release is reached, `cut` holds the earliest
+  // publication among every version above it.
+  //
+  // A release published at or after `cut` was never the highest version, so it was
+  // never a target and gets no entry: the backport case above. Its own publication
+  // cannot lower `cut` for the versions below it, either, since it is later.
+  //
+  // A span that CLOSED before the run list begins gets no entry, and so renders
+  // "—". Bucketing it would tally 0 runs and the row would read "0 CI" -- or "≥0"
+  // once the floor marker applies -- which is a measurement the page cannot support:
+  // the whole span sits in the blind spot before runs[0], so the honest answer is
+  // unknown rather than a number. "—" already means exactly that here, and it keeps
+  // the floor marker for the one kind of row it informs: a span the list reaches
+  // INTO but not back to the start of.
+  //
+  // NO RUNS AT ALL MEANS NO SPANS. An empty merged list is not a measurement of zero
+  // CI: it is what a failed query leaves behind (the collector writes null, not [],
+  // exactly so the two stay distinguishable), or a series too young to hold one.
+  // Bucketing against it would tally 0 for every release and print a bold, confident
+  // Linux figure with "0" beside it -- the silent zero this page avoids everywhere
+  // else. Leaving the map empty renders every row as unadjusted with "—" instead.
+  const earliestRun = runs.length ? runs[0].at : null;
+  const ciByTag = new Map();
+  if (earliestRun !== null) {
+    let cut = null;
+    for (const r of stableByVersion) {
+      const end = cut;
+      if (cut === null || r.published_at < cut) cut = r.published_at;
+      if (end !== null && r.published_at >= end) continue;
+      if (end !== null && end <= earliestRun) continue;
+      ciByTag.set(r.tag, tally(runs.filter((run) =>
+        run.at >= r.published_at && (end === null || run.at < end))));
+    }
+  }
+
+  // Is a release's CI count a floor rather than a total?
+  //
+  // Only when runs are actually missing from the FRONT of its span. The merged
+  // list holds every run any snapshot ever reported, so what bounds it below is
+  // runs[0] -- the earliest run the page knows about, whatever snapshot reported it.
+  // A release published before that instant has lost runs off the front of its
+  // span and can only state a floor; one published after it has its whole span
+  // covered, because the list reaches back past its start.
+  //
+  // THE total_count TEST THAT USED TO GUARD THIS IS GONE, deliberately. It asked
+  // whether the first snapshot's page of 100 was the workflow's entire history --
+  // `smoke_runs_total_count <= 100` -- and treated that as "nothing is missing
+  // anywhere". The count is a measurement of ONE MOMENT: it read 76 in the first
+  // snapshot here, while the merged list already holds 98 installing runs, because
+  // runs created after that snapshot pushed the true total past 100. So the test
+  // answered "complete" for a history that is not, and suppressed the floor marker
+  // on v0.8.1 -- a release whose span genuinely opens 31 hours before the oldest
+  // run the page has. It printed a bare 8 against a Linux column of 84.
+  //
+  // That staleness was always there; it just could not be seen while only the
+  // current release was adjusted, since the current release is never the one missing
+  // runs off its front. Comparing against runs[0] needs no count and cannot go
+  // stale: it is a fact about the list the page is actually summing. The case the
+  // count existed to protect -- a release predating the workflow itself -- is
+  // reported as a floor now, which is the weaker and true claim ("at least this
+  // many"), rather than a total that happens to be right for a reason the page
+  // cannot verify.
+  const partialFor = (rel) => runs.length > 0
+    && rel.published_at < runs[0].at;
+
+  const rows = rels.map((r) => {
+    const isCurrent = r.tag === current;
+
+    // Every release with a span gets a CI figure, so a row reads "—" only when
+    // there is genuinely nothing to say: no run list in any snapshot, a release
+    // that was never the smoke test's target (a pre-release or a backport), or one
+    // with no published_at to start a span with.
+    const ci = ciByTag.get(r.tag) || null;
+    const ciRuns = ci === null ? null : ci.runs;
+    // Summed per run, for the reason in installsOf: an arch matrix makes a run worth
+    // one install per job that ran, and this span reaches back across runs from before
+    // the matrix existed, which were worth one apiece.
+    const ciInstalls = ci === null ? null : ci.installs;
+    const ciPartial = ci !== null && partialFor(r);
+
+    // Both platform columns are NON-CI, so that "Installs" means one thing across
+    // the whole table. Each comes off its own column: the Linux smoke test's from
+    // Linux and, since #956, the macOS smoke test's from Mac.
+    //
+    // Through people(), not a bare Math.max: the clamp alone would render an
+    // underflow as a bold, plausible number, which is the failure people() exists
+    // to prevent.
+    const linuxEst = ci !== null ? people(r.linux, ci.linux) : null;
+    // Not marked as a floor the way Linux can be: the macOS smoke test began long
+    // after the oldest run this page holds, so no span has lost macOS runs off its
+    // front, and a span before it began truly had none.
+    const macEst = ci !== null ? people(r.mac, ci.darwin) : null;
+    // Unadjusted is said, as in the Linux column, now that Mac has CI to subtract.
+    const macCell = macEst === null
+      ? `<span class="delta" title="not adjusted for CI — the run history does not reach a span when the smoke test installed this release, so its CI installs are unknown">${r.mac}</span>`
+      : macEst.underflow
+        ? `<span class="delta" title="${r.mac} Mac installs including CI, against ${ci.darwin} CI, so this would be ${macEst.raw}">~0</span>`
+        : `${macEst.value}`;
+
+    // Where no estimate is possible the figure is shown UNADJUSTED and said to be,
+    // rather than printed bare under a footnote claiming CI is excluded. Four ways
+    // to land here, all of them "this row has no span": a release old enough that
+    // its whole span predates the run list, one that was never the smoke test's
+    // target, one with no published_at, or no snapshot carrying smoke_runs at all.
+    // One reason covers them, and none of them is about whether the row is current
+    // -- which no longer decides this.
+    const linuxCell = linuxEst === null
+      ? `<span class="delta" title="not adjusted for CI — the run history does not reach a span when the smoke test installed this release, so its CI installs are unknown">${r.linux}</span>`
+      : linuxEst.underflow
+        ? `<span class="delta" title="${r.linux} Linux installs including CI, against ${ci.linux} CI, so this would be ${linuxEst.raw}">~0</span>`
+        // A floor subtracted gives an upper bound, not a figure.
+        : ciPartial
+          ? `<span class="delta" title="CI for this release is a floor, so this is an upper bound">≤${linuxEst.value}</span>`
+          : `<strong class="mac">${linuxEst.value}</strong>`;
+
+    return `<tr>
+      <td><code>${esc(r.tag)}</code>${
+        isCurrent ? ' <span class="pre">current</span>'
+          : r.prerelease ? ' <span class="pre">pre-release</span>' : ""
+      }</td>
+      <td>${linuxCell}</td>
+      <td class="mac">${macCell}</td>
+      <td class="delta"${ciRuns !== null
+        ? ` title="${ciRuns} runs, one install per job that ran (${ci.linux} Linux, ${ci.darwin} macOS), while ${esc(r.tag)} was the highest stable version${ciPartial ? " — at least this many; the run history does not reach back to publication" : ""}"`
+        : ""}>${
+        ciInstalls === null ? "—"
+          : (ciPartial ? "≥" : "") + ciInstalls
+      }</td>
+    </tr>`;
+  }).join("");
+
+  el.innerHTML = `<table>
+    <thead><tr>
+      <th>Release</th>
+      <th>Linux Installs</th><th>Mac Installs</th>
+      <th>CI Tests</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table>
+  <p class="sub" style="margin-top:.7rem">
+    <strong>Linux</strong> and <strong>Mac Installs</strong> are lifetime figures.
+    CI is subtracted on <strong>every release the run history reaches</strong>,
+    because the smoke tests install the highest stable version when they run — so each
+    stable release owns the runs from its publication until a higher version is
+    published. Each platform loses its own test's installs: the Linux smoke test's come
+    off Linux, and the macOS smoke test's, which began with #956, off Mac. A figure
+    is greyed and <strong>unadjusted</strong> where its CI cannot be counted: no run
+    list in any snapshot, a release with no publication date, or a pre-release or
+    backport, which the smoke test never takes as its fresh install.
+    <strong>Read the Linux column against Mac with the CI column in hand.</strong>
+    Lifetime, Mac is the larger platform here; the releases where Linux leads are the
+    ones that were current while the smoke test was running, and the CI figure beside
+    each is how much of that lead was the test.
+    Both columns come from tarball downloads, halved because each install fetches
+    two binaries of one platform, so they can disagree with the independent
+    <code>checksums.txt</code> count. <code>checksums.txt</code> is the figure to
+    trust where they differ.
+    <strong>CI Tests</strong> is one install per job of either smoke test that ran
+    (one job per runner), with the Linux and macOS split in its hover text: a run
+    carries no tag, so what is known is that it
+    installed the highest stable version when it started, which is what assigns it
+    to a release.
+    <code>—</code> means unknown, not zero; <code>≥</code> means the run history does
+    not reach back to publication, so the CI figure is a floor and the Linux figure
+    beside it an upper bound.
+  </p>`;
+}
+
+// Cache-bust: gh-pages is served through a CDN that will otherwise hand back
+// yesterday's data.json for minutes after the daily commit lands.
+fetch(`data.json?t=${Date.now()}`)
+  .then((r) => {
+    if (!r.ok) throw new Error(`data.json: HTTP ${r.status}`);
+    return r.json();
+  })
+  .then((data) => {
+    const snapshots = (data.snapshots || []).slice().sort((a, b) =>
+      a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+    runs = mergeRuns(snapshots);
+    renderDaily(snapshots);
+    renderReleases(snapshots);
+  })
+  .catch((err) => {
+    document.getElementById("daily").innerHTML =
+      `<p class="empty">Could not load data.json — ${esc(err.message)}</p>`;
+  });
+</script>
+
+</body>
+</html>
